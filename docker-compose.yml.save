@@ -1,0 +1,316 @@
+###############################################################################
+# PFE DevSecOps – Phase 1 + Phase 2 : SSO + Détection d'anomalies IA
+# Version complète avec Kafka, Zookeeper, Grafana, Redpanda Console et pont Keycloak→Kafka
+###############################################################################
+
+services:
+  # ==========================================================================
+  # BASE DE DONNÉES PRINCIPALE
+  # ==========================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: pfe-postgres
+    environment:
+      POSTGRES_USER: pfe
+      POSTGRES_PASSWORD: pfe_secret
+      POSTGRES_DB: keycloak
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./db/init-databases.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./db/iam.sql:/docker-entrypoint-initdb.d/02-iam.sql
+      - ./db/ticketing.sql:/docker-entrypoint-initdb.d/03-ticketing.sql
+      - ./db/audit.sql:/docker-entrypoint-initdb.d/04-audit.sql
+      - ./db/migration-phase2.sql:/docker-entrypoint-initdb.d/05-migration-phase2.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pfe"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - pfe-net
+
+  # ==========================================================================
+  # ANNUAIRE LDAP LÉGER
+  # ==========================================================================
+  lldap:
+    image: lldap/lldap:stable
+    container_name: pfe-lldap
+    environment:
+      - LLDAP_JWT_SECRET=super-secret-jwt-key-change-me
+      - LLDAP_LDAP_USER_PASS=admin_password
+      - LLDAP_LDAP_BASE_DN=dc=pfe,dc=local
+    ports:
+      - "3890:3890"
+      - "17170:17170"
+    volumes:
+      - lldap_data:/data
+    networks:
+      - pfe-net
+
+  # ==========================================================================
+  # KEYCLOAK - SERVEUR D'AUTHENTIFICATION
+  # ==========================================================================
+  keycloak:
+    image: quay.io/keycloak/keycloak:24.0
+    container_name: pfe-keycloak
+    command:
+      - start-dev
+      - --import-realm
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USER
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - pfe-net
+
+  # ==========================================================================
+  # APPLICATIONS FLASK
+  # ==========================================================================
+  app-iam:
+    build:
+      context: ./apps/iam
+    container_name: pfe-app-iam
+    volumes:
+      - ./shared:/app/shared
+      - ./shared/templates/base.html:/app/templates/base.html
+    environment:
+      APP_NAME: "IAM"
+      APP_SECRET_KEY: "iam-secret-key-change-me"
+      OIDC_CLIENT_ID: "app-iam"
+      OIDC_CLIENT_SECRET: "iam-secret"
+      OIDC_ISSUER: "http://keycloak:8080/realms/pfe"
+      OIDC_REDIRECT_URI: "http://192.168.222.146:5001/callback"
+      DATABASE_URL: "postgresql://pfe:pfe_secret@postgres:5432/iam_db"
+      FLASK_PORT: "5001"
+    ports:
+      - "5001:5001"
+    depends_on:
+      - keycloak
+      - postgres
+    networks:
+      - pfe-net
+
+  app-ticketing:
+    build:
+      context: ./apps/ticketing
+    container_name: pfe-app-ticketing
+    volumes:
+      - ./shared:/app/shared
+      - ./shared/templates/base.html:/app/templates/base.html
+    environment:
+      APP_NAME: "Ticketing"
+      APP_SECRET_KEY: "ticketing-secret-key-change-me"
+      OIDC_CLIENT_ID: "app-ticketing"
+      OIDC_CLIENT_SECRET: "ticketing-secret"
+      OIDC_ISSUER: "http://keycloak:8080/realms/pfe"
+      OIDC_REDIRECT_URI: "http://192.168.222.146:5002/callback"
+      DATABASE_URL: "postgresql://pfe:pfe_secret@postgres:5432/ticketing_db"
+      FLASK_PORT: "5002"
+    ports:
+      - "5002:5002"
+    depends_on:
+      - keycloak
+      - postgres
+    networks:
+      - pfe-net
+
+  app-audit:
+    build:
+      context: ./apps/audit
+    container_name: pfe-app-audit
+    volumes:
+      - ./shared:/app/shared
+      - ./shared/templates/base.html:/app/templates/base.html
+    environment:
+      APP_NAME: "Audit"
+      APP_SECRET_KEY: "audit-secret-key-change-me"
+      OIDC_CLIENT_ID: "app-audit"
+      OIDC_CLIENT_SECRET: "audit-secret"
+      OIDC_ISSUER: "http://keycloak:8080/realms/pfe"
+      OIDC_REDIRECT_URI: "http://192.168.222.146:5003/callback"
+      DATABASE_URL: "postgresql://pfe:pfe_secret@postgres:5432/audit_db"
+      FLASK_PORT: "5003"
+    ports:
+      - "5003:5003"
+    depends_on:
+      - keycloak
+      - postgres
+    networks:
+      - pfe-net
+
+  # ==========================================================================
+  # KAFKA - MESSAGE BROKER
+  # ==========================================================================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: pfe-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - pfe-net
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: pfe-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    networks:
+      - pfe-net
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ==========================================================================
+  # PONT KEYCLOAK → KAFKA (avec Dockerfile dédié)
+  # ==========================================================================
+  keycloak-kafka-bridge:
+    build:
+      context: ./scripts
+      dockerfile: Dockerfile.bridge
+    container_name: pfe-keycloak-bridge
+    volumes:
+      - ./scripts:/app
+      - /tmp:/tmp
+    working_dir: /app
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC: keycloak-events
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: pfe
+      POSTGRES_PASSWORD: pfe_secret
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - pfe-net
+    restart: unless-stopped
+
+  # ==========================================================================
+  # DÉTECTION D'ANOMALIES PAR IA
+  # ==========================================================================
+  anomaly-detector:
+    build:
+      context: ./apps/anomaly-detector
+      dockerfile: Dockerfile
+    container_name: pfe-anomaly-detector
+    restart: unless-stopped
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: pfe
+      DB_PASSWORD: pfe_secret
+      ANALYSIS_INTERVAL: "300"
+      ANOMALY_THRESHOLD: "0.6"
+      LOOKBACK_HOURS: "24"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: keycloak-events
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - pfe-net
+
+  # ==========================================================================
+  # MONITORING - GRAFANA
+  # ==========================================================================
+  grafana:
+    image: grafana/grafana:10.2.3
+    container_name: pfe-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - pfe-net
+
+  # ==========================================================================
+  # REDPANDA CONSOLE - Interface Web pour Kafka
+  # ==========================================================================
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v2.3.1
+    container_name: pfe-redpanda-console
+    ports:
+      - "8081:8080"
+    environment:
+      KAFKA_BROKERS: kafka:9092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - pfe-net
+  # ==========================================================================
+  # NGINX - REVERSE PROXY HTTPS
+  # ==========================================================================
+  nginx:
+    image: nginx:alpine
+    container_name: pfe-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+    networks:
+      - pfe-net
+    depends_on:
+      - keycloak
+      - app-iam
+      - app-ticketing
+      - app-audit
+
+# ==========================================================================
+# VOLUMES PERSISTANTS
+# ==========================================================================
+volumes:
+  pg_data:
+  lldap_data:
+  grafana_data:
+  zookeeper_data:
+  kafka_data:
+
+# ==========================================================================
+# RÉSEAU
+# ==========================================================================
+networks:
+  pfe-net:
+    driver: bridge

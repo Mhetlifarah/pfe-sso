@@ -1,0 +1,26 @@
+events {
+    worker_connections 1024;
+}
+
+http {
+    # Redirection HTTP → HTTPS
+    server {
+        listen 80;
+        server_name 192.168.222.146;
+        return 301 https://$server_name$request_uri;
+    }
+    
+    # Serveur HTTPS (test simple)
+    server {
+        listen 443 ssl;
+        server_name 192.168.222.146;
+        
+        ssl_certificate /etc/nginx/ssl/cert.pem;
+        ssl_certificate_key /etc/nginx/ssl/key.pem;
+        
+        location / {
+            return 200 "✅ HTTPS fonctionne !\n";
+            add_header Content-Type text/plain;
+        }
+    }
+}

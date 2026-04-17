@@ -1,0 +1,111 @@
+"""
+================================================================================
+  shared/database.py – Connexion PostgreSQL pour les 3 applications
+================================================================================
+  Rôle : Fonctions génériques pour interagir avec PostgreSQL
+  Auteur : Projet PFE DevSecOps
+  Date : 2026
+================================================================================
+"""
+
+import os
+import psycopg2
+import psycopg2.extras
+
+
+def get_db():
+    """Retourne une connexion PostgreSQL par défaut."""
+    conn = psycopg2.connect(os.environ["DATABASE_URL"])
+    conn.autocommit = True
+    return conn
+
+
+def get_db_for_database(dbname):
+    """
+    Retourne une connexion PostgreSQL pour une base spécifique.
+    Utilisé pour iam_db, ticketing_db, audit_db
+    """
+    base_url = os.environ["DATABASE_URL"]
+    parts = base_url.rsplit('/', 1)
+    new_url = f"{parts[0]}/{dbname}"
+    conn = psycopg2.connect(new_url)
+    conn.autocommit = True
+    return conn
+
+
+def query(sql, params=None):
+    """Exécute une requête SELECT et retourne les lignes en dictionnaires."""
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(sql, params)
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def execute(sql, params=None):
+    """Exécute une requête INSERT/UPDATE/DELETE sur la base par défaut."""
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+    finally:
+        conn.close()
+
+
+def execute_on_db(dbname, sql, params=None):
+    """Exécute une requête sur une base spécifique."""
+    conn = get_db_for_database(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+    finally:
+        conn.close()
+
+
+def log_action_with_details(dbname, table_name, username, action, ip_address, user_agent, keycloak_id=None, session_id=None):
+    """
+    ============================================================================
+    FONCTION PRINCIPALE DE LOG - AVEC SESSION_ID
+    ============================================================================
+    Enregistre une action avec IP, User-Agent et SESSION_ID dans la base.
+    
+    Arguments:
+        dbname: Nom de la base (iam_db, ticketing_db, audit_db)
+        table_name: Nom de la table (audit_log ou action_logs)
+        username: Nom de l'utilisateur
+        action: Action effectuée (VIEW_DASHBOARD, LOGIN, etc.)
+        ip_address: Adresse IP du client
+        user_agent: User-Agent du navigateur
+        keycloak_id: ID Keycloak (optionnel)
+        session_id: ID de session (optionnel) - NOUVEAU !
+    """
+    conn = get_db_for_database(dbname)
+    try:
+        with conn.cursor() as cur:
+            # Cas 1: Avec keycloak_id ET session_id (recommandé)
+            if keycloak_id and session_id:
+                cur.execute(f"""
+                    INSERT INTO {table_name} 
+                    (username, keycloak_id, action, ip_address, user_agent, session_id, timestamp)
+                    VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                """, (username, keycloak_id, action, ip_address, user_agent, session_id))
+            
+            # Cas 2: Avec keycloak_id seulement (compatibilité)
+            elif keycloak_id:
+                cur.execute(f"""
+                    INSERT INTO {table_name} 
+                    (username, keycloak_id, action, ip_address, user_agent, timestamp)
+                    VALUES (%s, %s, %s, %s, %s, NOW())
+                """, (username, keycloak_id, action, ip_address, user_agent))
+            
+            # Cas 3: Sans keycloak_id
+            else:
+                cur.execute(f"""
+                    INSERT INTO {table_name} 
+                    (username, action, ip_address, user_agent, timestamp)
+                    VALUES (%s, %s, %s, %s, NOW())
+                """, (username, action, ip_address, user_agent))
+    finally:
+        conn.close()
